@@ -1,10 +1,16 @@
 import os
 import glob
 import numpy as np
-import torch
-from torch.utils.data import Dataset
-import albumentations as A
-from albumentations.pytorch import ToTensorV2
+
+try:
+    import torch
+    from torch.utils.data import Dataset
+    import albumentations as A
+    from albumentations.pytorch import ToTensorV2
+    TORCH_AVAILABLE = True
+except ImportError:
+    TORCH_AVAILABLE = False
+    class Dataset: pass
 
 class GeoglyphDataset(Dataset):
     def __init__(self, data_dir, transform=None):

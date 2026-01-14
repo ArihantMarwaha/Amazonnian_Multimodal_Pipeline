@@ -13,3 +13,4 @@ tqdm
 numpy
 matplotlib
 pandas
+whitebox
