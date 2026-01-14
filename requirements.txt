@@ -1,0 +1,15 @@
+torch>=2.0.0
+torchvision
+rasterio
+geopandas
+shapely
+pyproj
+scikit-learn
+scikit-image
+albumentations
+segmentation-models-pytorch
+joblib
+tqdm
+numpy
+matplotlib
+pandas
