@@ -1,139 +1,108 @@
 import os
-import torch
-import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader, random_split
-from torch.utils.tensorboard import SummaryWriter
-import segmentation_models_pytorch as smp
+import joblib
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
 from dataset import GeoglyphDataset
 from tqdm import tqdm
-import sklearn.metrics
+import numpy as np
 
-class DiceBCELoss(nn.Module):
-    def __init__(self, weight=None, size_average=True):
-        super(DiceBCELoss, self).__init__()
-        self.bce = nn.BCEWithLogitsLoss(weight=weight)
+try:
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+    import segmentation_models_pytorch as smp
+    TORCH_AVAILABLE = True
+except ImportError:
+    TORCH_AVAILABLE = False
 
-    def forward(self, inputs, targets, smooth=1):
-        # BCE
-        bce_loss = self.bce(inputs, targets)
-        
-        # Dice
-        inputs = torch.sigmoid(inputs)
-        inputs = inputs.view(-1)
-        targets = targets.view(-1)
-        
-        intersection = (inputs * targets).sum()
-        dice_loss = 1 - (2.*intersection + smooth)/(inputs.sum() + targets.sum() + smooth)
-        
-        return 0.5 * bce_loss + 0.5 * dice_loss
+if TORCH_AVAILABLE:
+    # Equation 3: Generalized Dice Loss
+    class PaperDiceLoss(nn.Module):
+        def __init__(self, smooth=1e-6):
+            super().__init__()
+            self.smooth = smooth
 
-def train_epoch(model, loader, criterion, optimizer, device):
-    model.train()
-    running_loss = 0.0
-    
-    for images, masks in tqdm(loader, desc="Training"):
-        images = images.to(device)
-        masks = masks.to(device)
-        
-        optimizer.zero_grad()
-        outputs = model(images)
-        loss = criterion(outputs, masks)
-        loss.backward()
-        optimizer.step()
-        
-        running_loss += loss.item()
-        
-    return running_loss / len(loader)
+        def forward(self, y_pred, y_true):
+            y_pred = torch.sigmoid(y_pred)
+            # Flatten
+            y_pred = y_pred.view(-1)
+            y_true = y_true.view(-1)
+            
+            intersection = (y_pred * y_true).sum()
+            dice = (2. * intersection + self.smooth) / (y_pred.sum() + y_true.sum() + self.smooth)
+            return 1 - dice
 
-def validate(model, loader, criterion, device):
-    model.eval()
-    running_loss = 0.0
-    all_preds = []
-    all_targets = []
-    
-    with torch.no_grad():
-        for images, masks in tqdm(loader, desc="Validation"):
-            images = images.to(device)
-            masks = masks.to(device)
+    def train_unet(data_dir, epochs=100, device="cuda"):
+        dataset = GeoglyphDataset(data_dir)
+        train_loader = DataLoader(dataset, batch_size=8, shuffle=True)
+        
+        # ResNet34 with 9 input channels
+        model = smp.Unet("resnet34", in_channels=9, classes=1, encoder_weights="imagenet").to(device)
+        optimizer = optim.Adam(model.parameters(), lr=1e-4)
+        criterion = PaperDiceLoss()
+        
+        best_loss = float('inf')
+        for epoch in range(epochs):
+            model.train()
+            epoch_loss = 0
+            for x, y in tqdm(train_loader, desc=f"Epoch {epoch+1}"):
+                x, y = x.to(device), y.to(device)
+                optimizer.zero_grad()
+                out = model(x)
+                loss = criterion(out, y)
+                loss.backward()
+                optimizer.step()
+                epoch_loss += loss.item()
             
-            outputs = model(images)
-            loss = criterion(outputs, masks)
-            running_loss += loss.item()
-            
-            # Metrics
-            preds = (torch.sigmoid(outputs) > 0.5).cpu().numpy().flatten()
-            targets = masks.cpu().numpy().flatten()
-            
-            all_preds.extend(preds)
-            all_targets.extend(targets)
-            
-    # Calculate Sklearn Metrics
-    precision = sklearn.metrics.precision_score(all_targets, all_preds, zero_division=0)
-    recall = sklearn.metrics.recall_score(all_targets, all_preds, zero_division=0)
-    f1 = sklearn.metrics.f1_score(all_targets, all_preds, zero_division=0)
-    iou = sklearn.metrics.jaccard_score(all_targets, all_preds, zero_division=0)
-    
-    return running_loss / len(loader), precision, recall, f1, iou
+            avg_loss = epoch_loss / len(train_loader)
+            print(f"Loss: {avg_loss:.4f}")
+            if avg_loss < best_loss:
+                best_loss = avg_loss
+                torch.save(model.state_dict(), "best_unet.pth")
+else:
+    def train_unet(*args, **kwargs):
+        print("[SKIP] PyTorch not available. U-Net training skipped.")
 
-def main(data_dir, epochs=50, batch_size=8, lr=1e-4):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
+def train_ml_ensemble(data_dir):
+    import glob
+    img_files = glob.glob(os.path.join(data_dir, "*_img.npy"))
     
-    # Dataset
-    full_dataset = GeoglyphDataset(data_dir)
-    train_size = int(0.8 * len(full_dataset))
-    val_size = len(full_dataset) - train_size
-    train_dataset, val_dataset = random_split(full_dataset, [train_size, val_size])
-    
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=2)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=2)
-    
-    # Model (U-Net with ResNet34 backbone, 5 input channels)
-    # Channels: NDVI, NDRE, GLCM, Slope, SVF
-    model = smp.Unet(
-        encoder_name="resnet34", 
-        encoder_weights="imagenet", 
-        in_channels=5, 
-        classes=1
-    )
-    model.to(device)
-    
-    # Optimization
-    criterion = DiceBCELoss()
-    optimizer = optim.Adam(model.parameters(), lr=lr)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, 'max', patience=5)
-    
-    # Logging
-    writer = SummaryWriter(log_dir="runs/geoglyph_experiment")
-    best_f1 = 0.0
-    
-    for epoch in range(epochs):
-        print(f"\nEpoch {epoch+1}/{epochs}")
-        train_loss = train_epoch(model, train_loader, criterion, optimizer, device)
-        val_loss, prec, rec, f1, iou = validate(model, val_loader, criterion, device)
+    X, y = [], []
+    print("Extracting tabular data for RF/SVM...")
+    for f in tqdm(img_files[:100]): # Limit for demo speed
+        img = np.load(f) # [9, 256, 256]
+        mask = np.load(f.replace("_img.npy", "_mask.npy"))
         
-        print(f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f}")
-        print(f"F1: {f1:.4f} | IoU: {iou:.4f} | Precision: {prec:.4f} | Recall: {rec:.4f}")
+        # Pixel-wise sampling
+        c, h, w = img.shape
+        pixels = img.reshape(c, -1).T
+        labels = mask.flatten()
         
-        writer.add_scalar('Loss/train', train_loss, epoch)
-        writer.add_scalar('Loss/val', val_loss, epoch)
-        writer.add_scalar('Metric/F1', f1, epoch)
-        writer.add_scalar('Metric/IoU', iou, epoch)
+        # Subsample to keep it balanced/manageable
+        pos_idx = np.where(labels == 1)[0]
+        neg_idx = np.where(labels == 0)[0]
         
-        scheduler.step(f1)
+        # Take all positives, and equal negatives
+        sel_idx = np.concatenate([pos_idx, np.random.choice(neg_idx, len(pos_idx))])
+        X.append(pixels[sel_idx])
+        y.append(labels[sel_idx])
         
-        if f1 > best_f1:
-            best_f1 = f1
-            torch.save(model.state_dict(), "best_model.pth")
-            print("Saved Best Model!")
-            
-    writer.close()
+    X = np.concatenate(X)
+    y = np.concatenate(y)
+    
+    # 500 Trees as per paper
+    print("Training Random Forest (500 trees)...")
+    rf = RandomForestClassifier(n_estimators=500, n_jobs=-1)
+    rf.fit(X, y)
+    joblib.dump(rf, "models/rf_500.joblib")
+    
+    print("Training SVM (RBF Kernel)...")
+    svm = SVC(kernel='rbf', probability=True)
+    svm.fit(X[::10], y[::10]) # Subsample SVM for speed
+    joblib.dump(svm, "models/svm_rbf.joblib")
 
 if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data_dir", type=str, required=True, help="Path to processed chips")
-    args = parser.parse_args()
-    
-    main(args.data_dir)
+    os.makedirs("models", exist_ok=True)
+    # train_unet("data/processed")
+    # train_ml_ensemble("data/processed")
+    pass
